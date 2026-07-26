@@ -32,8 +32,12 @@ const ISO_CURRENCY_BY_NUMERIC: Record<number, string> = {
 function resolveUnbilledCurrency(mov: ApiMovNoFactur): string | undefined {
   if (mov.origenTransaccion !== "INT") return undefined;
   const alpha = mov.codigoMonedaOrigen !== undefined ? ISO_CURRENCY_BY_NUMERIC[mov.codigoMonedaOrigen] : undefined;
-  // Fallback: si es INT pero no reconocemos el código, asumir USD (caso más común en TC chilenas).
-  return alpha && alpha !== "CLP" ? alpha : "USD";
+  // Un movimiento de origen internacional puede venir facturado en pesos (codigoMonedaOrigen 152):
+  // respetar lo que informa el banco en vez de forzar USD, porque un consumidor que asume USD
+  // registraría el monto con un error de ~1000x.
+  if (alpha) return alpha;
+  // Solo cuando el banco no informa un código reconocible: USD es el caso más común en TC chilenas.
+  return "USD";
 }
 interface ApiNoFacturResponse { fechaProximaFacturacionCalendario: string; fechaProximoVencimiento?: string; fechaVencimiento?: string; gastosPeriodo?: number; montoGastosPeriodo?: number; listaMovNoFactur: ApiMovNoFactur[]; }
 interface ApiFechaFacturacion { fechaFacturacion: string; existeEstadoCuentaNacional: string; existeEstadoCuentaInternacional: string; }
