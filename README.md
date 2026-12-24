@@ -109,6 +109,8 @@ SANTANDER_PASS=tu_clave
 # Banco de Chile
 BANCOCHILE_RUT=12345678-9
 BANCOCHILE_PASS=tu_clave
+## Opcional: estados de cuenta anteriores de la tarjeta (0 a 12)
+BCHILE_MONTHS=3
 
 # Banco Edwards
 EDWARDS_RUT=12345678-9
