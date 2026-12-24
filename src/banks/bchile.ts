@@ -41,6 +41,7 @@ function resolveUnbilledCurrency(mov: ApiMovNoFactur): string | undefined {
 }
 interface ApiNoFacturResponse { fechaProximaFacturacionCalendario: string; fechaProximoVencimiento?: string; fechaVencimiento?: string; gastosPeriodo?: number; montoGastosPeriodo?: number; listaMovNoFactur: ApiMovNoFactur[]; }
 interface ApiFechaFacturacion { fechaFacturacion: string; existeEstadoCuentaNacional: string; existeEstadoCuentaInternacional: string; }
+interface ApiFechasFacturacion { existenEstadosDeCuenta: boolean; numeroCuenta: string | null; listaNacional: ApiFechaFacturacion[]; listaInternacional: ApiFechaFacturacion[]; }
 interface ApiTransaccionFacturada { fechaTransaccionString: string; montoTransaccion: number; descripcion: string; cuotas: string; grupo: string; }
 interface ApiResumenNested { montoFacturado?: number; pagoMinimo?: number; fechaFacturacionActual?: string; fechaVencimientoFacturacion?: string; fechaProximaFacturacion?: string; }
 interface ApiResumenFacturado { existeEstadoCuenta: boolean; seccionOperaciones?: { transaccionesTarjetas: ApiTransaccionFacturada[] }; seccionCargosImpuestosAbonos?: { transaccionesTarjetas: ApiTransaccionFacturada[] | null }; resumen?: ApiResumenNested; totalFacturado?: number; montoTotalFacturado?: number; montoTotal?: number; fechaVencimiento?: string; fechaPago?: string; pagoMinimo?: number; montoMinimoPago?: number; montoMinimoAPagar?: number; }
@@ -273,6 +274,86 @@ async function fetchAccountMovements(page: Page, products: ApiProduct[], fullNam
   return { movements, balance };
 }
 
+// ─── Estados de cuenta (facturados) ──────────────────────────────
+
+type ApiPost = <T>(path: string, body: unknown) => Promise<T>;
+
+/** Estados de cuenta anteriores al último que se deben leer (BCHILE_MONTHS, 0 a 12). */
+export function historicalMonths(raw: string | undefined = process.env.BCHILE_MONTHS): number {
+  return Math.min(Math.max(parseInt(raw || "0", 10) || 0, 0), 12);
+}
+
+/**
+ * Lee el último estado de cuenta de una tarjeta y, si se pide, los `extraMonths` anteriores.
+ *
+ * Una compra facturada solo aparece en su propio estado de cuenta: si pasa más de un cierre entre
+ * dos ejecuciones, leer únicamente el último la pierde. Solo el último completa los datos de
+ * `card` (lastStatement, próximas fechas); los anteriores aportan movimientos.
+ */
+export async function fetchBilledStatements(
+  post: ApiPost, baseBody: { mascara: string }, fechas: ApiFechasFacturacion,
+  card: CreditCardBalance, extraMonths: number, debugLog: string[],
+): Promise<BankMovement[]> {
+  const { numeroCuenta } = fechas;
+  // El banco entrega las fechas de la más reciente a la más antigua.
+  const available = [...new Set((fechas.listaNacional ?? []).map(f => f.fechaFacturacion).filter(Boolean))];
+  if (!fechas.existenEstadosDeCuenta || !numeroCuenta || available.length === 0) return [];
+
+  const selected = available.slice(0, 1 + extraMonths);
+  debugLog.push(`  Leyendo ${selected.length} de ${available.length} estado(s) de cuenta`);
+
+  const movements: BankMovement[] = [];
+  // En serie, para no lanzar todas las consultas al banco a la vez.
+  for (const [index, fechaFacturacion] of selected.entries()) {
+    const body = { ...baseBody, fechaFacturacion, numeroCuenta };
+    const [nacR, intR] = await Promise.allSettled([
+      post<ApiResumenFacturado>("tarjetas/estadocuenta/nacional/resumen-por-fecha", body),
+      post<ApiResumenFacturado>("tarjetas/estadocuenta/internacional/resumen-por-fecha", body),
+    ]);
+    for (const [r, tipo, currency] of [[nacR, "nacional", undefined], [intR, "internacional", "USD"]] as const) {
+      // Un estado de cuenta que falla queda en el log y no impide leer los demás.
+      try {
+        if (r.status === "rejected") throw r.reason;
+        if (!r.value.existeEstadoCuenta) continue;
+        movements.push(...statementMovements(r.value, baseBody.mascara, currency));
+        if (index === 0) applyLatestStatement(card, r.value, fechaFacturacion);
+      } catch (err) {
+        debugLog.push(`    → Error en estado de cuenta ${tipo} ${fechaFacturacion}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  return movements;
+}
+
+function statementMovements(res: ApiResumenFacturado, mascara: string, currency?: string): BankMovement[] {
+  const allTx = [
+    ...(res.seccionOperaciones?.transaccionesTarjetas ?? []),
+    ...(res.seccionCargosImpuestosAbonos?.transaccionesTarjetas ?? []),
+  ];
+  return allTx
+    .filter(tx => {
+      // Skip section-subtotal rows (e.g. "TOTAL PAGOS A LA CUENTA").
+      const desc = tx.descripcion.trim().toUpperCase();
+      return !(desc.startsWith("TOTAL ") && desc.endsWith("A LA CUENTA"));
+    })
+    .map(tx => facturadoToMovement(tx, MOVEMENT_SOURCE.credit_card_billed, mascara, currency));
+}
+
+function applyLatestStatement(card: CreditCardBalance, res: ApiResumenFacturado, fechaFacturacion: string): void {
+  // Override nextBillingDate/nextDueDate with accurate date-format values from resumen
+  if (res.resumen?.fechaProximaFacturacion) card.nextBillingDate = normalizeDate(res.resumen.fechaProximaFacturacion);
+  if (!card.nextDueDate && res.resumen?.fechaVencimientoFacturacion) card.nextDueDate = normalizeDate(res.resumen.fechaVencimientoFacturacion);
+  if (card.lastStatement) return;
+
+  const billedAmount = res.resumen?.montoFacturado ?? res.totalFacturado ?? res.montoTotalFacturado ?? res.montoTotal;
+  const dueDateRaw = res.resumen?.fechaVencimientoFacturacion ?? res.fechaVencimiento ?? res.fechaPago;
+  const minimumPayment = res.resumen?.pagoMinimo ?? res.pagoMinimo ?? res.montoMinimoPago ?? res.montoMinimoAPagar;
+  if (!billedAmount || !dueDateRaw) return;
+  const billingDate = normalizeDate(res.resumen?.fechaFacturacionActual ?? fechaFacturacion);
+  card.lastStatement = { billingDate, billedAmount, dueDate: normalizeDate(dueDateRaw), minimumPayment };
+  card.billingPeriod = monthYearLabel(billingDate);
+}
+
 async function fetchCreditCardData(page: Page, fullName: string, debugLog: string[]): Promise<{ movements: BankMovement[]; creditCards: CreditCardBalance[] }> {
   const movements: BankMovement[] = [];
   const creditCards: CreditCardBalance[] = [];
@@ -321,56 +402,10 @@ async function fetchCreditCardData(page: Page, fullName: string, debugLog: strin
 
     // Facturados
     try {
-      const fechas = await apiPost<{ existenEstadosDeCuenta: boolean; numeroCuenta: string | null; listaNacional: ApiFechaFacturacion[]; listaInternacional: ApiFechaFacturacion[] }>(page, "tarjetas/estadocuenta/fechas-facturacion", baseBody);
-      if (fechas.existenEstadosDeCuenta) {
-        const ccEntry = creditCards[creditCards.length - 1];
-        const latestFecha = fechas.listaNacional?.[0]?.fechaFacturacion;
-        const numeroCuenta = fechas.numeroCuenta;
-        if (latestFecha && numeroCuenta) {
-          const resumenBody = { ...baseBody, fechaFacturacion: latestFecha, numeroCuenta };
-          const [nacR, intR] = await Promise.allSettled([
-            apiPost<ApiResumenFacturado>(page, "tarjetas/estadocuenta/nacional/resumen-por-fecha", resumenBody),
-            apiPost<ApiResumenFacturado>(page, "tarjetas/estadocuenta/internacional/resumen-por-fecha", resumenBody),
-          ]);
-          for (const [r, currency] of [[nacR, undefined], [intR, "USD"]] as const) {
-            if (r.status !== "fulfilled" || !r.value.existeEstadoCuenta) continue;
-            const res = r.value;
-
-            const allTx = [
-              ...(res.seccionOperaciones?.transaccionesTarjetas ?? []),
-              ...(res.seccionCargosImpuestosAbonos?.transaccionesTarjetas ?? []),
-            ];
-            for (const tx of allTx) {
-              // Skip section-subtotal rows (e.g. "TOTAL PAGOS A LA CUENTA").
-              const desc = tx.descripcion.trim().toUpperCase();
-              if (desc.startsWith("TOTAL ") && desc.endsWith("A LA CUENTA")) continue;
-              movements.push(facturadoToMovement(tx, MOVEMENT_SOURCE.credit_card_billed, mascara, currency));
-            }
-
-            // Override nextBillingDate/nextDueDate with accurate date-format values from resumen
-            if (res.resumen?.fechaProximaFacturacion) ccEntry.nextBillingDate = normalizeDate(res.resumen.fechaProximaFacturacion);
-            if (!ccEntry.nextDueDate && res.resumen?.fechaVencimientoFacturacion) ccEntry.nextDueDate = normalizeDate(res.resumen.fechaVencimientoFacturacion);
-
-            if (!ccEntry.lastStatement) {
-              const billedAmount = res.resumen?.montoFacturado ?? res.totalFacturado ?? res.montoTotalFacturado ?? res.montoTotal;
-              const dueDateRaw = res.resumen?.fechaVencimientoFacturacion ?? res.fechaVencimiento ?? res.fechaPago;
-              const minimumPayment = res.resumen?.pagoMinimo ?? res.pagoMinimo ?? res.montoMinimoPago ?? res.montoMinimoAPagar;
-              const billingDateRaw = res.resumen?.fechaFacturacionActual ?? latestFecha;
-              if (billedAmount && dueDateRaw) {
-                const billingDate = normalizeDate(billingDateRaw);
-                ccEntry.lastStatement = {
-                  billingDate,
-                  billedAmount,
-                  dueDate: normalizeDate(dueDateRaw),
-                  minimumPayment,
-                };
-                ccEntry.billingPeriod = monthYearLabel(billingDate);
-              }
-            }
-          }
-        }
-      }
-    } catch { /* ignore */ }
+      const fechas = await apiPost<ApiFechasFacturacion>(page, "tarjetas/estadocuenta/fechas-facturacion", baseBody);
+      const post = <T>(path: string, body: unknown) => apiPost<T>(page, path, body);
+      movements.push(...await fetchBilledStatements(post, baseBody, fechas, creditCards[creditCards.length - 1], historicalMonths(), debugLog));
+    } catch (err) { debugLog.push(`    → Error leyendo estados de cuenta: ${err instanceof Error ? err.message : String(err)}`); }
   }
 
   return { movements, creditCards };
