@@ -89,6 +89,17 @@ export interface CreditCardBalance {
   movements?: BankMovement[];
 }
 
+/** Una lectura que falló aunque el resto del scraping haya funcionado */
+export interface ReadError {
+  scope: "account" | "credit_card";
+  /** Cuenta o tarjeta afectada (ej: "Visa ****1234") */
+  label: string;
+  /** Qué dato quedó incompleto o no se pudo leer. "all" = no se pudo leer ninguna */
+  what: "balance" | "movements" | "unbilled" | "billed" | "all";
+  /** Detalle del error */
+  error: string;
+}
+
 /** Resultado del scraping */
 export interface ScrapeResult {
   /** Si el scraping fue exitoso */
@@ -103,6 +114,11 @@ export interface ScrapeResult {
   movements?: BankMovement[];
   /** @deprecated Use accounts[].balance instead. Kept for compatibility during migration. */
   balance?: number;
+  /**
+   * Lecturas que fallaron con success = true: los datos de esas cuentas o tarjetas están incompletos.
+   * Ausente si no falló nada o si el banco todavía no lo informa (hoy: bchile).
+   */
+  readErrors?: ReadError[];
   /** Mensaje de error si success = false */
   error?: string;
   /** Screenshot en base64 (para debugging) */

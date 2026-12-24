@@ -50,6 +50,7 @@ export type {
   ScrapeResult,
   ScraperOptions,
   CreditCardBalance,
+  ReadError,
 } from "./types.js";
 
 export { MOVEMENT_SOURCE, CARD_OWNER } from "./types.js";
