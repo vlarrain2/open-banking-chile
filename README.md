@@ -260,6 +260,16 @@ if (result.success) {
 }
 ```
 
+### Lecturas incompletas
+
+Si el banco falla al leer una cuenta o tarjeta, el resto se entrega igual con `success: true` y el detalle queda en `readErrors` (por ahora solo Banco de Chile). Revísalo antes de dar por completos los datos:
+
+```json
+"readErrors": [
+  { "scope": "credit_card", "label": "Visa ****1234", "what": "billed", "error": "nacional 20/02/2026: API POST → 500" }
+]
+```
+
 ### Campo `source`
 
 Cada movimiento incluye un campo `source` que indica su origen:
