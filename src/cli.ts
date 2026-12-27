@@ -147,6 +147,10 @@ Ejemplos:
     spinner.stop(`${bank.name} — ${count} movimiento${count !== 1 ? "s" : ""} obtenido${count !== 1 ? "s" : ""}`);
   }
 
+  for (const e of result.readErrors ?? []) {
+    console.error(`⚠️  Lectura incompleta: ${e.label} (${e.what}): ${e.error}`);
+  }
+
   const indent = flags.has("--pretty") ? 2 : undefined;
 
   if (flags.has("--movements")) {

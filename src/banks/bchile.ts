@@ -1,5 +1,5 @@
 import type { Page } from "puppeteer-core";
-import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, ScrapeResult, ScraperOptions } from "../types.js";
+import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, ReadError, ScrapeResult, ScraperOptions } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
 import { closePopups, delay, formatRut, monthYearLabel, normalizeDate, deduplicateMovements, deduplicateAcrossSources, normalizeInstallments } from "../utils.js";
 import { runScraper } from "../infrastructure/scraper-runner.js";
@@ -11,6 +11,8 @@ import { detect2FA, waitFor2FA } from "../actions/two-factor.js";
 const BANK_URL = "https://portalpersonas.bancochile.cl/persona/";
 const API_BASE = "https://portalpersonas.bancochile.cl/mibancochile/rest/persona";
 
+
+const MAX_CARTOLA_PAGES = 25;
 
 const TWO_FACTOR_CONFIG = {
   timeoutEnvVar: "BCHILE_2FA_TIMEOUT_SEC",
@@ -48,6 +50,8 @@ interface ApiResumenFacturado { existeEstadoCuenta: boolean; seccionOperaciones?
 interface ApiCartolaMov { descripcion: string; monto: number; saldo: number; tipo: string; fechaContable: string; }
 type ApiCartolaResponse = { movimientos: ApiCartolaMov[]; pagina: Array<{ totalRegistros: number; masPaginas: boolean }> };
 
+type ApiPost = <T>(path: string, body: unknown) => Promise<T>;
+
 // ─── API helpers ─────────────────────────────────────────────────
 
 async function apiGet<T>(page: Page, path: string): Promise<T> {
@@ -72,6 +76,21 @@ async function apiPost<T>(page: Page, path: string, body: unknown = {}): Promise
     if (!r.ok) throw new Error(`API POST ${url} → ${r.status}`);
     return r.json();
   }, `${API_BASE}/${path}`, JSON.stringify(body));
+}
+
+// ─── Lecturas fallidas ───────────────────────────────────────────
+
+type OnReadError = (what: ReadError["what"], err: unknown) => void;
+
+const errorMessage = (err: unknown): string => err instanceof Error ? err.message : String(err);
+
+/** Registra una lectura fallida en el resultado y en el debug log. */
+function recordReadError(readErrors: ReadError[], debugLog: string[], scope: ReadError["scope"], label: string): OnReadError {
+  return (what, err) => {
+    const error = errorMessage(err);
+    readErrors.push({ scope, label, what, error });
+    debugLog.push(`    → Error en ${label} (${what}): ${error}`);
+  };
 }
 
 // ─── Login ───────────────────────────────────────────────────────
@@ -231,7 +250,23 @@ function facturadoToMovement(tx: ApiTransaccionFacturada, source: MovementSource
   return { date: normalizeDate(tx.fechaTransaccionString), description: tx.descripcion.trim(), amount: tx.grupo === "pagos" ? Math.abs(tx.montoTransaccion) : -Math.abs(tx.montoTransaccion), balance: 0, source, card: cardMask, ...(currency && { currency }), installments: normalizeInstallments(tx.cuotas) };
 }
 
-async function fetchAccountMovements(page: Page, products: ApiProduct[], fullName: string, rut: string, debugLog: string[]): Promise<{ movements: BankMovement[]; balance?: number }> {
+/** Lee todas las páginas de la cartola. Si una falla, entrega lo leído hasta ahí e informa el error. */
+export async function fetchCartola(post: ApiPost, cuentaSeleccionada: object, onError: OnReadError): Promise<ApiCartolaMov[]> {
+  const movs: ApiCartolaMov[] = [];
+  try {
+    await post("movimientos/getConfigConsultaMovimientos", { cuentasSeleccionadas: [cuentaSeleccionada] });
+    for (let p = 1; p <= MAX_CARTOLA_PAGES; p++) {
+      const cartola = await post<ApiCartolaResponse>("bff-pper-prd-cta-movimientos/movimientos/getCartola", { cuentaSeleccionada, cabecera: { statusGenerico: true, paginacionDesde: 1 + movs.length } });
+      if (!cartola.movimientos?.length) return movs;
+      movs.push(...cartola.movimientos);
+      if (!cartola.pagina?.[0]?.masPaginas) return movs;
+    }
+    onError("movements", `quedan páginas sin leer después de ${MAX_CARTOLA_PAGES}`);
+  } catch (err) { onError("movements", err); }
+  return movs;
+}
+
+async function fetchAccountMovements(page: Page, products: ApiProduct[], fullName: string, rut: string, debugLog: string[], readErrors: ReadError[]): Promise<{ movements: BankMovement[]; balance?: number }> {
   const accounts = products.filter(p => p.tipo === "cuenta" || p.tipo === "cuentaCorrienteMonedaLocal");
   const seenNums = new Set<string>();
   const unique = accounts.filter(a => { if (seenNums.has(a.numero)) return false; seenNums.add(a.numero); return true; });
@@ -245,38 +280,19 @@ async function fetchAccountMovements(page: Page, products: ApiProduct[], fullNam
   let balance: number | undefined;
 
   for (const acct of unique) {
-    debugLog.push(`  Fetching ${acct.descripcionLogo} ${acct.mascara}`);
+    const label = `${acct.descripcionLogo} ${acct.mascara}`;
+    debugLog.push(`  Fetching ${label}`);
     const cuentaSeleccionada = { nombreCliente: fullName, rutCliente: rut, numero: acct.numero, mascara: acct.mascara, selected: true, codigoProducto: acct.codigo, claseCuenta: acct.claseCuenta, moneda: acct.codigoMoneda };
-
-    try {
-      await apiPost(page, "movimientos/getConfigConsultaMovimientos", { cuentasSeleccionadas: [cuentaSeleccionada] });
-      const cartola = await apiPost<ApiCartolaResponse>(page, "bff-pper-prd-cta-movimientos/movimientos/getCartola", { cuentaSeleccionada, cabecera: { statusGenerico: true, paginacionDesde: 1 } });
-
-      if (cartola.movimientos) {
-        for (const mov of cartola.movimientos) movements.push(cartolaMovToMovement(mov));
-        if (balance === undefined && acct.codigoMoneda === "CLP" && cartola.movimientos.length > 0) balance = cartola.movimientos[0].saldo;
-
-        let hasMore = cartola.movimientos.length > 0 && (cartola.pagina?.[0]?.masPaginas ?? false);
-        let offset = 1 + cartola.movimientos.length;
-        for (let p = 2; hasMore && p <= 25; p++) {
-          try {
-            const next = await apiPost<ApiCartolaResponse>(page, "bff-pper-prd-cta-movimientos/movimientos/getCartola", { cuentaSeleccionada, cabecera: { statusGenerico: true, paginacionDesde: offset } });
-            if (!next.movimientos?.length) break;
-            for (const mov of next.movimientos) movements.push(cartolaMovToMovement(mov));
-            offset += next.movimientos.length;
-            hasMore = next.pagina?.[0]?.masPaginas ?? false;
-          } catch { hasMore = false; }
-        }
-      }
-    } catch (err) { debugLog.push(`    → Error: ${err instanceof Error ? err.message : String(err)}`); }
+    const post: ApiPost = (path, body) => apiPost(page, path, body);
+    const movs = await fetchCartola(post, cuentaSeleccionada, recordReadError(readErrors, debugLog, "account", label));
+    movements.push(...movs.map(cartolaMovToMovement));
+    if (balance === undefined && acct.codigoMoneda === "CLP" && movs.length > 0) balance = movs[0].saldo;
   }
 
   return { movements, balance };
 }
 
 // ─── Estados de cuenta (facturados) ──────────────────────────────
-
-type ApiPost = <T>(path: string, body: unknown) => Promise<T>;
 
 /** Estados de cuenta anteriores al último que se deben leer (BCHILE_MONTHS, 0 a 12). */
 export function historicalMonths(raw: string | undefined = process.env.BCHILE_MONTHS): number {
@@ -292,7 +308,7 @@ export function historicalMonths(raw: string | undefined = process.env.BCHILE_MO
  */
 export async function fetchBilledStatements(
   post: ApiPost, baseBody: { mascara: string }, fechas: ApiFechasFacturacion,
-  card: CreditCardBalance, extraMonths: number, debugLog: string[],
+  card: CreditCardBalance, extraMonths: number, debugLog: string[], onError: OnReadError,
 ): Promise<BankMovement[]> {
   const { numeroCuenta } = fechas;
   // El banco entrega las fechas de la más reciente a la más antigua.
@@ -311,14 +327,14 @@ export async function fetchBilledStatements(
       post<ApiResumenFacturado>("tarjetas/estadocuenta/internacional/resumen-por-fecha", body),
     ]);
     for (const [r, tipo, currency] of [[nacR, "nacional", undefined], [intR, "internacional", "USD"]] as const) {
-      // Un estado de cuenta que falla queda en el log y no impide leer los demás.
+      // Un estado de cuenta que falla se informa y no impide leer los demás.
       try {
         if (r.status === "rejected") throw r.reason;
         if (!r.value.existeEstadoCuenta) continue;
         movements.push(...statementMovements(r.value, baseBody.mascara, currency));
         if (index === 0) applyLatestStatement(card, r.value, fechaFacturacion);
       } catch (err) {
-        debugLog.push(`    → Error en estado de cuenta ${tipo} ${fechaFacturacion}: ${err instanceof Error ? err.message : String(err)}`);
+        onError("billed", `${tipo} ${fechaFacturacion}: ${errorMessage(err)}`);
       }
     }
   }
@@ -354,31 +370,38 @@ function applyLatestStatement(card: CreditCardBalance, res: ApiResumenFacturado,
   card.billingPeriod = monthYearLabel(billingDate);
 }
 
-async function fetchCreditCardData(page: Page, fullName: string, debugLog: string[]): Promise<{ movements: BankMovement[]; creditCards: CreditCardBalance[] }> {
+export async function fetchCreditCardData(post: ApiPost, fullName: string, debugLog: string[], readErrors: ReadError[]): Promise<{ movements: BankMovement[]; creditCards: CreditCardBalance[] }> {
   const movements: BankMovement[] = [];
   const creditCards: CreditCardBalance[] = [];
 
   let cards: ApiCardInfo[];
-  try { cards = await apiPost<ApiCardInfo[]>(page, "tarjetas/widget/informacion-tarjetas", {}); } catch { return { movements, creditCards }; }
+  try { cards = await post<ApiCardInfo[]>("tarjetas/widget/informacion-tarjetas", {}); } catch (err) {
+    recordReadError(readErrors, debugLog, "credit_card", "Tarjetas de crédito")("all", err);
+    return { movements, creditCards };
+  }
   if (cards.length === 0) return { movements, creditCards };
 
   debugLog.push(`  Found ${cards.length} credit card(s)`);
 
   for (const card of cards) {
     const cardLabel = `${card.marca} ${card.tipo} ${card.numero.slice(-8)}`.trim();
+    const onError = recordReadError(readErrors, debugLog, "credit_card", cardLabel);
     const mascara = card.numero.replace(/\*/g, "").length <= 4 ? `****${card.numero.slice(-4)}` : card.numero;
     const baseBody = { idTarjeta: card.idProducto, codigoProducto: "TNM", tipoTarjeta: `${card.marca} ${card.tipo}`.trim(), mascara, nombreTitular: fullName };
     const body = { ...baseBody, tipoCliente: "T" as const };
 
     const [saldoResult, noFactResult] = await Promise.allSettled([
-      apiPost<ApiCardSaldo>(page, "tarjeta-credito-digital/saldo/obtener-saldo", body),
-      apiPost<ApiNoFacturResponse>(page, "tarjeta-credito-digital/movimientos-no-facturados", body),
+      post<ApiCardSaldo>("tarjeta-credito-digital/saldo/obtener-saldo", body),
+      post<ApiNoFacturResponse>("tarjeta-credito-digital/movimientos-no-facturados", body),
     ]);
 
     if (saldoResult.status === "fulfilled") {
       const s = saldoResult.value;
       creditCards.push({ label: cardLabel, national: { used: s.cupoUtilizadoNacional, available: s.cupoDisponibleNacional, total: s.cupoTotalNacional }, international: { used: s.cupoUtilizadoInternacional, available: s.cupoDisponibleInternacional, total: s.cupoTotalInternacional, currency: "USD" } });
-    } else { creditCards.push({ label: cardLabel }); }
+    } else {
+      creditCards.push({ label: cardLabel });
+      onError("balance", saldoResult.reason);
+    }
 
     if (noFactResult.status === "fulfilled") {
       const nf = noFactResult.value;
@@ -398,14 +421,13 @@ async function fetchCreditCardData(page: Page, fullName: string, debugLog: strin
         ? periodExpensesRaw
         : unbilledMovs.filter(m => m.amount < 0).reduce((s, m) => s + Math.abs(m.amount), 0);
       movements.push(...unbilledMovs);
-    }
+    } else { onError("unbilled", noFactResult.reason); }
 
     // Facturados
     try {
-      const fechas = await apiPost<ApiFechasFacturacion>(page, "tarjetas/estadocuenta/fechas-facturacion", baseBody);
-      const post = <T>(path: string, body: unknown) => apiPost<T>(page, path, body);
-      movements.push(...await fetchBilledStatements(post, baseBody, fechas, creditCards[creditCards.length - 1], historicalMonths(), debugLog));
-    } catch (err) { debugLog.push(`    → Error leyendo estados de cuenta: ${err instanceof Error ? err.message : String(err)}`); }
+      const fechas = await post<ApiFechasFacturacion>("tarjetas/estadocuenta/fechas-facturacion", baseBody);
+      movements.push(...await fetchBilledStatements(post, baseBody, fechas, creditCards[creditCards.length - 1], historicalMonths(), debugLog, onError));
+    } catch (err) { onError("billed", err); }
   }
 
   return { movements, creditCards };
@@ -457,27 +479,32 @@ async function scrapeBchile(session: BrowserSession, options: ScraperOptions): P
     return { success: false, bank, accounts: [], error: `No se pudo obtener datos: ${err instanceof Error ? err.message : String(err)}`, screenshot: ss as string, debug: debugLog.join("\n") };
   }
 
+  const readErrors: ReadError[] = [];
+
   // Balance
   let balance: number | undefined;
+  let balanceError: unknown;
   try {
     const saldos = await apiGet<Array<{ moneda: string; tipo: string; disponible: number }>>(page, "bff-pp-prod-ctas-saldos/productos/cuentas/saldos");
     const clp = saldos.find(s => s.moneda === "CLP" && s.tipo === "CUENTA_CORRIENTE");
     if (clp) { balance = clp.disponible; debugLog.push(`  Balance CLP: $${balance}`); }
-  } catch { /* ignore */ }
+  } catch (err) { balanceError = err; }
 
   const fullName = products.nombre || `${clientData.datosCliente.nombres} ${clientData.datosCliente.apellidoPaterno}`.trim();
 
   // Account movements
   debugLog.push("6. Fetching account movements via API...");
   progress("Extrayendo movimientos de cuenta...");
-  const acctResult = await fetchAccountMovements(page, products.productos, fullName, products.rut, debugLog);
+  const acctResult = await fetchAccountMovements(page, products.productos, fullName, products.rut, debugLog, readErrors);
   if (balance === undefined && acctResult.balance !== undefined) balance = acctResult.balance;
+  // El saldo de la cartola sirve de respaldo: solo falta si tampoco se pudo leer ahí.
+  if (balance === undefined && balanceError) recordReadError(readErrors, debugLog, "account", "Cuenta corriente")("balance", balanceError);
   debugLog.push(`  Account movements: ${acctResult.movements.length}`);
 
   // Credit card data
   debugLog.push("7. Fetching credit card data via API...");
   progress("Extrayendo datos de tarjeta de crédito...");
-  const tcResult = await fetchCreditCardData(page, fullName, debugLog);
+  const tcResult = await fetchCreditCardData((path, body) => apiPost(page, path, body), fullName, debugLog, readErrors);
   debugLog.push(`  TC movements: ${tcResult.movements.length}`);
 
   // Distribute TC movements into each card's movements array
@@ -491,7 +518,7 @@ async function scrapeBchile(session: BrowserSession, options: ScraperOptions): P
 
   const totalTc = tcResult.creditCards.reduce((s, cc) => s + (cc.movements?.length ?? 0), 0);
   debugLog.push(`8. Total: ${acctResult.movements.length} account + ${totalTc} TC movements`);
-  progress(`Listo — ${acctResult.movements.length + totalTc} movimientos totales`);
+  progress(`Listo — ${acctResult.movements.length + totalTc} movimientos totales${readErrors.length > 0 ? `, ${readErrors.length} lectura(s) fallida(s)` : ""}`);
 
   await doSave(page, "06-final");
   const ss = doScreenshots ? await page.screenshot({ encoding: "base64" }) as string : undefined;
@@ -501,6 +528,7 @@ async function scrapeBchile(session: BrowserSession, options: ScraperOptions): P
     bank,
     accounts: [{ balance, movements: deduplicateMovements(acctResult.movements) }],
     creditCards: tcResult.creditCards.length > 0 ? tcResult.creditCards : undefined,
+    ...(readErrors.length > 0 && { readErrors }),
     screenshot: ss,
     debug: debugLog.join("\n"),
   };
